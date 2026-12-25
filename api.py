@@ -34,7 +34,13 @@ listed for it in RELATIONS. eq_ci filters (tickers/symbols) are
 case-insensitive exact match; ilike filters are case-insensitive substring;
 eq filters are exact (digit strings are coerced to int for the integer
 columns -- filing_year, cycle, fiscal_year, cik).
+
+/trades and /insiders also take ?filed_from= and ?filed_to= (YYYY-MM-DD,
+both inclusive), ?sort=filed_date (default: the trade date) and
+?order=asc|desc (default desc) -- see BY_FILED_DATE.
 """
+
+import datetime
 
 import duckdb
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
@@ -179,6 +185,21 @@ RELATIONS = {
     ], "date DESC, mention_count DESC"),
 }
 
+# Datasets that can be filtered and sorted by filing date: a trade is often
+# disclosed weeks after it happened, so newest-trade-first buries new filings.
+# name -> (trade date column, tiebreak columns)
+# The tiebreak makes the order total, so ?offset= pages neither repeat nor
+# drop rows that share a date. `trades` has no key to break ties on, so it
+# lists every column that can differ; rows still tied after that are identical.
+BY_FILED_DATE = {
+    "trades": ("txn_date", [
+        "link", "chamber", "last_name", "first_name", "office", "owner",
+        "asset_name", "asset_type", "tkr", "tkr_recovered", "tx_type",
+        "amount_low", "amount_high", "txn_date", "filed_date",
+    ]),
+    "insiders": ("trans_date", ["accession_number", "trans_seq"]),
+}
+
 
 def _connect():
     return duckdb.connect(DB_PATH, read_only=True)
@@ -220,6 +241,33 @@ def _limit_offset(query_params):
     return limit, offset
 
 
+def _filed_date_query(dataset, query_params):
+    """(where, params, order) for a BY_FILED_DATE dataset. Column names and
+    directions only ever come from the fixed choices here, never from the
+    request. A bad value is a 400: ignoring it would return the wrong rows
+    looking like the right ones."""
+    trade_date, tiebreak = BY_FILED_DATE[dataset]
+    where, params = [], []
+    for name, op in (("filed_from", ">="), ("filed_to", "<=")):
+        val = query_params.get(name)
+        if not val:
+            continue
+        try:
+            day = datetime.date.fromisoformat(val)
+        except ValueError:
+            raise HTTPException(400, f"{name} must be a date like 2026-12-22")
+        # insider_trades keeps filed_date as ISO text, trades as a DATE
+        where.append(f"CAST(filed_date AS VARCHAR) {op} ?")
+        params.append(day.isoformat())
+    sort = query_params.get("sort") or trade_date
+    if sort not in (trade_date, "filed_date"):
+        raise HTTPException(400, f"sort must be {trade_date} or filed_date")
+    direction = (query_params.get("order") or "desc").lower()
+    if direction not in ("asc", "desc"):
+        raise HTTPException(400, "order must be asc or desc")
+    return where, params, f"{sort} {direction} NULLS LAST, {', '.join(tiebreak)}"
+
+
 def list_dataset(dataset, query_params):
     """The one function behind every /{dataset} route -- build + run a
     filtered, paginated SELECT against RELATIONS[dataset]."""
@@ -227,6 +275,10 @@ def list_dataset(dataset, query_params):
         raise HTTPException(404, f"unknown dataset {dataset!r} -- see GET / for the list")
     rel, filters, order = RELATIONS[dataset]
     where, params = _build_where(filters, query_params)
+    if dataset in BY_FILED_DATE:
+        filed_where, filed_params, order = _filed_date_query(dataset, query_params)
+        where += filed_where
+        params += filed_params
     limit, offset = _limit_offset(query_params)
     sql = f"SELECT * FROM {rel}"
     if where:
@@ -356,6 +408,28 @@ def selftest():
     r = c.get("/trades?tkr=aapl&limit=5")
     assert r.status_code == 200
     assert all(row["tkr"] == "AAPL" for row in r.json())
+
+    # filing-date filter and sort, and paging that covers every row once
+    for name, (trade_date, _tiebreak) in BY_FILED_DATE.items():
+        newest = c.get(f"/{name}?sort=filed_date&limit=1").json()[0]["filed_date"]
+        rows = c.get(f"/{name}?filed_from={newest}&filed_to={newest}&limit=1000").json()
+        assert rows and all(row["filed_date"] == newest for row in rows), name
+        day_before = datetime.date.fromisoformat(newest) - datetime.timedelta(days=1)
+        rows = c.get(f"/{name}?filed_to={day_before}&sort=filed_date&limit=1000").json()
+        dates = [row["filed_date"] for row in rows]
+        assert dates and dates[0] < newest and dates == sorted(dates, reverse=True), name
+        rows = c.get(f"/{name}?sort=filed_date&order=asc&limit=1000").json()
+        assert [row["filed_date"] for row in rows] == sorted(row["filed_date"] for row in rows), name
+        default = c.get(f"/{name}?limit=1000").json()
+        assert default == c.get(f"/{name}?sort={trade_date}&order=desc&limit=1000").json(), name
+        for sort in (trade_date, "filed_date"):
+            whole = c.get(f"/{name}?sort={sort}&limit=200").json()
+            paged = [row for offset in range(0, 200, 40)
+                     for row in c.get(f"/{name}?sort={sort}&limit=40&offset={offset}").json()]
+            assert paged == whole, f"{name}: pages by {sort} do not line up"
+        for bad in ("filed_from=12/22/2026", "filed_to=yesterday", "sort=ticker",
+                    "sort=filed_date;--", "order=sideways"):
+            assert c.get(f"/{name}?{bad}").status_code == 400, f"{name}?{bad}"
 
     # Rate limiting: verify the *mechanism* (Limiter + SlowAPIMiddleware +
     # key_func + 429 handler) actually triggers, using a throwaway 2/minute

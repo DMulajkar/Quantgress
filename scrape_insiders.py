@@ -36,6 +36,12 @@ interrupted bulk run and a repeated live run resume/dedupe cleanly. A Form
 4/A amendment gets its own accession_number and is stored as its own row --
 same "as filed" posture as the raw congress trade tables, no attempt to
 collapse amendments into the original.
+
+Both modes download first and only then open the database, so api.py keeps
+answering while a run is in progress: DuckDB locks every other process out,
+readers included, for as long as a write connection is open. Live mode
+writes once per index day, and skips downloading filings it already has, so
+an interrupted backfill picks up where it stopped.
 """
 
 import csv
@@ -66,6 +72,9 @@ RATE_LIMIT_SECS = 0.15  # SEC's own guidance caps automated access at 10 req/sec
 # ponytail: 7, same reasoning as Phase 7 -- filling the whole bulk-to-live gap
 # after a fresh quarter boundary can take more than one run; --days widens it.
 DAYS_DEFAULT = 7
+# How long to wait for another process (an API request, another scraper's
+# cron job) to let go of the database before giving up.
+LOCK_WAIT_SECS = 900
 
 TABLE = "insider_trades"
 COLUMNS = ["accession_number", "trans_seq", "filed_date", "trans_date",
@@ -84,6 +93,23 @@ def ensure_table(con):
         security_title VARCHAR, trans_code VARCHAR, acquired_disposed VARCHAR,
         shares DOUBLE, price_per_share DOUBLE, shares_owned_following DOUBLE,
         PRIMARY KEY (accession_number, trans_seq))""")
+
+
+def _connect_write(wait=None):
+    """Open the database for writing, retrying while another process has it
+    open. Keep what happens between this and close() short -- see the module
+    docstring."""
+    deadline = time.monotonic() + (LOCK_WAIT_SECS if wait is None else wait)
+    while True:
+        try:
+            return duckdb.connect(DB_PATH)
+        except duckdb.IOException as e:
+            # Linux says "Could not set lock on file", Windows "being used by
+            # another process"; anything else won't fix itself by waiting
+            held = "lock" in str(e) or "used by another process" in str(e)
+            if not held or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 def _num(x):
@@ -306,23 +332,62 @@ def _insert_rows(con, done, rows):
     actually added -- not just a count -- since a rerun can skip some rows in
     a filing and add others, so "added" isn't reliably a prefix of `rows`."""
     added, skipped = [], 0
-    insert_sql = f"INSERT INTO {TABLE} ({','.join(COLUMNS)}) VALUES ({','.join('?' * len(COLUMNS))})"
     for row in rows:
         key = (row["accession_number"], row["trans_seq"])
         if key in done:
             skipped += 1
             continue
-        con.execute(insert_sql, [row[c] for c in COLUMNS])
         done.add(key)
         added.append(row)
+    if added:
+        # One statement with a list per column, not one INSERT per row: 2000
+        # rows took ~8s row by row, and the API is locked out for all of it.
+        # ON CONFLICT: `done` was read before the download, so another run
+        # may have stored the same filing since.
+        types = {"trans_seq": "INTEGER", "shares": "DOUBLE", "price_per_share": "DOUBLE",
+                 "shares_owned_following": "DOUBLE"}
+        lists = ", ".join(f"unnest(?::{types.get(c, 'VARCHAR')}[])" for c in COLUMNS)
+        con.execute(f"INSERT INTO {TABLE} ({','.join(COLUMNS)}) SELECT {lists} ON CONFLICT DO NOTHING",
+                    [[row[c] for row in added] for c in COLUMNS])
     return added, skipped
 
 
+def _load_done():
+    """{(accession_number, trans_seq), ...} already stored."""
+    con = _connect_write()
+    try:
+        ensure_table(con)
+        return {(r[0], r[1]) for r in con.execute(
+            f"SELECT accession_number, trans_seq FROM {TABLE}").fetchall()}
+    finally:
+        con.close()
+
+
+def _store(done, rows):
+    """Write `rows` in one transaction on a connection opened just for it.
+    Returns the rows added."""
+    if not rows:
+        return []
+    con = _connect_write()
+    try:
+        con.execute("BEGIN")
+        added, _ = _insert_rows(con, done, rows)
+        con.execute("COMMIT")
+        return added
+    finally:
+        con.close()
+
+
+def _count():
+    con = _connect_write()
+    try:
+        return con.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
+    finally:
+        con.close()
+
+
 def main_bulk(quarter=None, limit=None):
-    con = duckdb.connect(DB_PATH)
-    ensure_table(con)
-    done = {(r[0], r[1]) for r in con.execute(
-        f"SELECT accession_number, trans_seq FROM {TABLE}").fetchall()}
+    done = _load_done()
 
     s = _session()
     quarters = list_quarters(s)
@@ -339,30 +404,32 @@ def main_bulk(quarter=None, limit=None):
     print(f"  {len(sub)} submissions, {len(trans)} Table I transactions, {len(owner)} owner rows")
 
     added = skipped = 0
-    insert_sql = f"INSERT INTO {TABLE} ({','.join(COLUMNS)}) VALUES ({','.join('?' * len(COLUMNS))})"
+    batch = []
     for row in parse_bulk_quarter(sub, trans, owner):
-        if limit is not None and added >= limit:
+        if limit is not None and added + len(batch) >= limit:
             break
         key = (row["accession_number"], row["trans_seq"])
         if key in done:
             skipped += 1
             continue
-        con.execute(insert_sql, [row[c] for c in COLUMNS])
-        done.add(key)
-        added += 1
-        if added % 2000 == 0:
+        batch.append(row)
+        if len(batch) == 2000:
+            added += len(_store(done, batch))
+            batch = []
             print(f"  ...{added} added so far")
+    added += len(_store(done, batch))
 
-    total = con.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
+    total = _count()
     print(f"\n{total} insider transactions in {DB_PATH}; this run added {added},"
           f" skipped {skipped} already-stored")
 
 
 def main_live(days=DAYS_DEFAULT, limit=None):
-    con = duckdb.connect(DB_PATH)
-    ensure_table(con)
-    done = {(r[0], r[1]) for r in con.execute(
-        f"SELECT accession_number, trans_seq FROM {TABLE}").fetchall()}
+    done = _load_done()
+    stored = {acc for acc, _ in done}
+    # The index lists a filing once per party (issuer and each owner), so the
+    # same accession comes up more than once in a day.
+    seen = set()
 
     s = _session()
     added = skipped = 0
@@ -373,31 +440,46 @@ def main_live(days=DAYS_DEFAULT, limit=None):
         date = today - datetime.timedelta(days=delta)
         filings = list(list_daily_form4(s, date))
         print(f"{date}: {len(filings)} Form 4 filings")
-        for path in filings:
-            if limit is not None and added >= limit:
-                break
-            time.sleep(RATE_LIMIT_SECS)
-            txt = fetch_filing(s, path)
-            if not txt:
-                continue
-            xml = extract_xml(txt)
-            if not xml:
-                continue
-            acc = accession_from_path(path)
-            rows = parse_form4_xml(xml, date.isoformat())
-            for row in rows:
-                row["accession_number"] = acc
-            new_rows, sk = _insert_rows(con, done, rows)
+        day_rows = []
+        try:
+            for path in filings:
+                if limit is not None and added + len(day_rows) >= limit:
+                    break
+                acc = accession_from_path(path)
+                if acc in seen:
+                    continue
+                seen.add(acc)
+                if acc in stored:
+                    skipped += 1
+                    continue
+                time.sleep(RATE_LIMIT_SECS)
+                txt = fetch_filing(s, path)
+                if not txt:
+                    continue
+                xml = extract_xml(txt)
+                if not xml:
+                    continue
+                try:
+                    rows = parse_form4_xml(xml, date.isoformat())
+                except (ET.ParseError, ValueError) as e:
+                    # one malformed filing must not cost the rest of its day
+                    print(f"  {acc}: unreadable, skipped ({e})")
+                    continue
+                for row in rows:
+                    row["accession_number"] = acc
+                day_rows += rows
+        finally:
+            # also on a network error or Ctrl-C: keep what was downloaded
+            new_rows = _store(done, day_rows)
             added += len(new_rows)
-            skipped += sk
             for row in new_rows:
                 print(f"  {row['ticker'] or row['issuer_name']:<8} {row['trans_code']} "
                       f"{row['acquired_disposed']} {row['shares']} @ {row['price_per_share']}"
                       f"  {row['owner_name']}")
 
-    total = con.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
+    total = _count()
     print(f"\n{total} insider transactions in {DB_PATH}; this run added {added},"
-          f" skipped {skipped} already-stored")
+          f" skipped {skipped} already-stored filings")
 
 
 SAMPLE_FORM4_XML = """<?xml version="1.0"?>
@@ -583,7 +665,102 @@ def selftest():
         time.sleep = real_sleep
     assert r.status_code == 200 and _FlakyThenOK.calls == 3
 
+    selftest_storage()
     print("selftest ok")
+
+
+def selftest_storage():
+    """The database half, on a throwaway file: what gets stored and skipped,
+    and that the database is not held open while downloading."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    global DB_PATH, _session, _get
+    real = DB_PATH, _session, _get, time.sleep
+    tmp = tempfile.mkdtemp()
+    DB_PATH = os.path.join(tmp, "selftest.duckdb")
+    today = datetime.date.today()
+    first, second = "0000000001-26-000001", "0000000001-26-000002"
+    broken = "0000000001-26-000003"
+    index = "".join(f"4  X  1  20260813  edgar/data/{cik}/{acc}.txt\n"
+                    for acc in (first, broken, second) for cik in (1, 2))
+    filing = f"<XML>\n{SAMPLE_FORM4_XML}</XML>"
+    fetched, fail_on = [], set()
+
+    def fake_get(s, url, tries=4, not_found=(404,)):
+        # Another process must be able to read the database mid-download.
+        # This is api.py's situation, and DuckDB's lock is per process.
+        if len(fetched) == 1:
+            subprocess.run([sys.executable, "-c", "import duckdb, sys; "
+                            "duckdb.connect(sys.argv[1], read_only=True)", DB_PATH], check=True)
+        if "daily-index" in url:
+            return type("R", (), {"text": index if f"{today:%Y%m%d}" in url else ""})
+        acc = accession_from_path(url)
+        fetched.append(acc)
+        if acc in fail_on:
+            raise requests.exceptions.ConnectionError("simulated outage")
+        return type("R", (), {"text": filing.replace("<value>143<", "<value>n/a<")
+                              if acc == broken else filing})
+
+    def stored():
+        con = duckdb.connect(DB_PATH, read_only=True)
+        try:
+            return con.execute(f"SELECT accession_number, filed_date, shares, price_per_share "
+                               f"FROM {TABLE} ORDER BY 1, trans_seq").fetchall()
+        finally:
+            con.close()
+
+    try:
+        _session, _get, time.sleep = (lambda: None), fake_get, (lambda _: None)
+
+        # an outage halfway through a day keeps what was already downloaded
+        fail_on.add(second)
+        try:
+            main_live(days=2)
+        except requests.exceptions.ConnectionError:
+            pass
+        else:
+            raise AssertionError("an outage must not look like a finished run")
+        want = (today.isoformat(), 143.0, 474.75)
+        assert stored() == [(first, *want)]
+        assert fetched == [first, broken, second], "one download per filing, not per index line"
+
+        # the rerun fetches only what is missing
+        fail_on.clear()
+        fetched.clear()
+        main_live(days=2)
+        assert fetched == [broken, second]
+        assert stored() == [(first, *want), (second, *want)]
+
+        # a row someone else stored after `done` was read is left alone, and
+        # NULLs survive the bulk insert
+        row = dict(dict.fromkeys(COLUMNS), accession_number=first, trans_seq=0)
+        _store(set(), [row, dict(row, trans_seq=1)])
+        assert stored() == [(first, *want), (first, None, None, None), (second, *want)]
+
+        # a database held by another process is waited for, then given up on
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import duckdb, sys; con = duckdb.connect(sys.argv[1]); "
+             "print('held', flush=True); sys.stdin.read()", DB_PATH],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            holder.stdout.readline()
+            try:
+                _connect_write(wait=0)
+            except duckdb.IOException:
+                pass
+            else:
+                raise AssertionError("expected the lock to be held")
+            time.sleep = lambda _: holder.communicate()  # released during the wait
+            _connect_write(wait=60).close()
+        finally:
+            holder.kill()
+            holder.wait()
+    finally:
+        DB_PATH, _session, _get, time.sleep = real
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def arg(flag, default=None):

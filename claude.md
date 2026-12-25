@@ -160,6 +160,8 @@ SEC quarterly data sets for the 2006→ backfill, EDGAR daily index for live. Tw
 - **`bulk`** — quarterly Insider Transactions Data Sets (2006 → latest posted quarter), one zip of tab-delimited tables per quarter.
 - **`live`** — EDGAR daily index + per-filing ownership XML, for the days since the last quarterly zip was posted (the bulk data set always lags by up to a quarter).
 
+Both run daily from `deploy/cron.d/quantgress-daily`. Both download first and open the database only to write: DuckDB locks out every other process, `api.py` included, while a write connection is open.
+
 Sequenced ahead of the name-matched datasets because CIK → ticker is a lookup table, not an inference — it exercises the new `entities.py` on easy mode first.
 
 > **Correction (build time):** the "CIK → ticker is a lookup table" framing undersold it. The ticker is already sitting right next to the CIK in both the bulk `SUBMISSION` table and the live XML (`ISSUERTRADINGSYMBOL` / `issuerTradingSymbol` on the issuer, not the reporting owner) — so there's no lookup to do, and **Phase 9 needs no `entities.py` resolution at all**.

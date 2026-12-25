@@ -6,4 +6,9 @@
      0    6    *    *    *   ubuntu   cd /home/ubuntu/quantgress && venv/bin/python daily.py >> logs/daily.log 2>&1
     15    6    *    *    *   ubuntu   cd /home/ubuntu/quantgress && venv/bin/python scrape_short_volume.py >> logs/short_volume.log 2>&1
     30    6    *    *    *   ubuntu   cd /home/ubuntu/quantgress && venv/bin/python scrape_insiders.py >> logs/insiders.log 2>&1
+# scrape_insiders.py with no arguments (above) only loads the latest posted
+# quarterly data set. --live fetches the Form 4s filed since, from EDGAR's daily
+# index. The 7-day window makes up for missed runs and late indexes; filings
+# already stored are not downloaded again.
+    30    5    *    *    *   ubuntu   cd /home/ubuntu/quantgress && venv/bin/python scrape_insiders.py --live --days 7 >> logs/insiders_live.log 2>&1
     45    6    *    *    *   ubuntu   cd /home/ubuntu/quantgress && venv/bin/python scrape_wsb.py >> logs/wsb.log 2>&1
